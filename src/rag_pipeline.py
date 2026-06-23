@@ -194,16 +194,18 @@ class RAGPipeline:
         context_text = format_docs(docs)
         filled_prompt = prompt.format(context=context_text, question=question)
 
-        # Use LLM stream
-        stream_gen = self.llm.stream(filled_prompt)
-
         def token_generator():
-            for chunk in stream_gen:
-                # Gemini returns AIMessageChunk with .content; others return str
-                if hasattr(chunk, "content"):
-                    yield chunk.content
-                else:
-                    yield str(chunk)
+            try:
+                # Gemini / ChatModel: stream() yields AIMessageChunk objects
+                for chunk in self.llm.stream(filled_prompt):
+                    if hasattr(chunk, "content"):
+                        yield chunk.content
+                    else:
+                        yield str(chunk)
+            except (NotImplementedError, AttributeError):
+                # Fallback for LLMs that don't support streaming (e.g. local pipelines)
+                result = self.llm.invoke(filled_prompt)
+                yield result.content if hasattr(result, "content") else str(result)
 
         return token_generator(), docs
 
