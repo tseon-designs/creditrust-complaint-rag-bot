@@ -18,7 +18,7 @@ import os
 
 import chromadb
 import pandas as pd
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from sentence_transformers import SentenceTransformer
 
 
@@ -146,46 +146,18 @@ def process_and_index(csv_path: str, persist_directory: str) -> None:
 
 # ── Parquet-based indexing (Task 3 – pre-built embeddings) ────────────────────
 
+import pyarrow.parquet as pq
+
 def index_from_parquet(parquet_path: str, persist_directory: str) -> None:
     """
-    Loads the pre-built complaint_embeddings.parquet and indexes it directly
+    Loads the pre-built complaint_embeddings.parquet in batches and indexes it directly
     into ChromaDB without re-computing embeddings (much faster).
-
-    Expected parquet schema:
-        chunk_text        : str   – the narrative chunk
-        embedding         : list  – pre-computed embedding vector
-        complaint_id      : str
-        product_category  : str
-        product           : str   (optional)
-        issue             : str   (optional)
-        chunk_index       : int   (optional)
     """
     if not os.path.exists(parquet_path):
         print(f"[ERROR] Parquet file not found: {parquet_path}")
-        print("Place complaint_embeddings.parquet inside data/raw/ and retry.")
         return
 
-    print(f"[Parquet] Loading {parquet_path}…")
-    df = pd.read_parquet(parquet_path)
-    print(f"[Parquet] Loaded {len(df):,} rows. Columns: {list(df.columns)}")
-
-    # Normalise column names (handle slight schema variations)
-    col_map = {}
-    for col in df.columns:
-        lc = col.lower().replace(" ", "_")
-        col_map[col] = lc
-    df = df.rename(columns=col_map)
-
-    required = {"chunk_text", "embedding"}
-    if not required.issubset(set(df.columns)):
-        # Try common alternatives
-        if "text" in df.columns:
-            df = df.rename(columns={"text": "chunk_text"})
-        if "embeddings" in df.columns:
-            df = df.rename(columns={"embeddings": "embedding"})
-        if not required.issubset(set(df.columns)):
-            print(f"[ERROR] Parquet must contain columns: {required}. Found: {list(df.columns)}")
-            return
+    print(f"[Parquet] Loading {parquet_path} in batches…")
 
     os.makedirs(persist_directory, exist_ok=True)
     client = chromadb.PersistentClient(path=persist_directory)
@@ -198,41 +170,77 @@ def index_from_parquet(parquet_path: str, persist_directory: str) -> None:
     collection = client.create_collection(name=collection_name)
 
     print("[Parquet] Building ChromaDB index from pre-built embeddings…")
-    batch_size = 256
-    total = len(df)
+    
+    try:
+        parquet_file = pq.ParquetFile(parquet_path)
+    except Exception as e:
+        print(f"[ERROR] Could not open Parquet file: {e}")
+        return
 
-    for i in range(0, total, batch_size):
-        batch = df.iloc[i : i + batch_size]
-        docs = batch["chunk_text"].tolist()
+    total = parquet_file.metadata.num_rows
+    batch_size = 256
+    indexed = 0
+
+    for batch in parquet_file.iter_batches(batch_size=batch_size):
+        df = batch.to_pandas()
+        
+        # Normalise column names
+        col_map = {}
+        for col in df.columns:
+            lc = col.lower().replace(" ", "_")
+            col_map[col] = lc
+        df = df.rename(columns=col_map)
+
+        if "document" in df.columns:
+            df = df.rename(columns={"document": "chunk_text"})
+        if "text" in df.columns:
+            df = df.rename(columns={"text": "chunk_text"})
+        if "embeddings" in df.columns:
+            df = df.rename(columns={"embeddings": "embedding"})
+
+        required = {"chunk_text", "embedding"}
+        if not required.issubset(set(df.columns)):
+            print(f"[ERROR] Parquet must contain columns: {required}. Found: {list(df.columns)}")
+            return
+
+        docs = df["chunk_text"].tolist()
         embs = [
             e.tolist() if hasattr(e, "tolist") else list(e)
-            for e in batch["embedding"]
+            for e in df["embedding"]
         ]
+        
         metas = []
-        for _, row in batch.iterrows():
+        ids = []
+        for j, row in df.iterrows():
+            m = row.get("metadata", {})
+            if not isinstance(m, dict):
+                m = {}
+            
+            c_id = str(m.get("complaint_id", row.get("id", f"unknown_{indexed+j}")))
+            c_idx = int(m.get("chunk_index", 0))
+            
             metas.append(
                 {
-                    "complaint_id": str(row.get("complaint_id", "unknown")),
-                    "product_category": str(row.get("product_category", "Unknown")),
-                    "product": str(row.get("product", "Unknown")),
-                    "issue": str(row.get("issue", "Unknown")),
-                    "chunk_index": int(row.get("chunk_index", 0)),
-                    "total_chunks": int(row.get("total_chunks", 1)),
+                    "complaint_id": c_id,
+                    "product_category": str(m.get("product_category", m.get("product", "Unknown"))),
+                    "product": str(m.get("product", "Unknown")),
+                    "issue": str(m.get("issue", "Unknown")),
+                    "chunk_index": c_idx,
+                    "total_chunks": int(m.get("total_chunks", 1)),
                 }
             )
-        batch_ids = [
-            f"{m['complaint_id']}_chunk_{m['chunk_index']}_{i + j}"
-            for j, m in enumerate(metas)
-        ]
+            ids.append(f"{c_id}_chunk_{c_idx}_{indexed + j}")
+
         collection.add(
             documents=docs,
             embeddings=embs,
             metadatas=metas,
-            ids=batch_ids,
+            ids=ids,
         )
-        print(f"  Indexed {min(i + batch_size, total):,} / {total:,}", end="\r")
+        indexed += len(df)
+        print(f"  Indexed {indexed:,} / {total:,}", end="\r")
 
-    print(f"\n[Parquet] ✅ Done — {total:,} chunks indexed from parquet.")
+    print(f"\n[Parquet] ✅ Done — {indexed:,} chunks indexed from parquet.")
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -249,7 +257,7 @@ if __name__ == "__main__":
     VECTOR_STORE_DIR = "vector_store"
 
     if args.parquet:
-        PARQUET_PATH = os.path.join("data", "raw", "complaint_embeddings.parquet")
+        PARQUET_PATH = os.path.join("data", "processed", "complaint_embeddings.parquet")
         index_from_parquet(PARQUET_PATH, VECTOR_STORE_DIR)
     else:
         CSV_PATH = os.path.join("data", "processed", "filtered_complaints.csv")
